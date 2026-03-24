@@ -34,7 +34,7 @@ pub const PosixTty = struct {
     fd: posix.fd_t,
 
     /// File.Writer for efficient buffered writing
-    tty_writer: std.fs.File.Writer,
+    tty_writer: std.Io.File.Writer,
 
     pub const SignalHandler = struct {
         context: *anyopaque,
@@ -43,7 +43,8 @@ pub const PosixTty = struct {
 
     /// global signal handlers
     var handlers: [8]SignalHandler = undefined;
-    var handler_mutex: std.Thread.Mutex = .{};
+    var handler_mutex: std.Io.Mutex = .init;
+    var handler_mutex_io: std.Io = undefined;
     var handler_idx: usize = 0;
 
     var handler_installed: bool = false;
@@ -51,13 +52,14 @@ pub const PosixTty = struct {
     /// initializes a Tty instance by opening /dev/tty and "making it raw". A
     /// signal handler is installed for SIGWINCH. No callbacks are installed, be
     /// sure to register a callback when initializing the event loop
-    pub fn init(buffer: []u8) !PosixTty {
+    pub fn init(io: std.Io, buffer: []u8) !PosixTty {
         // Open our tty
-        const fd = try posix.open("/dev/tty", .{ .ACCMODE = .RDWR }, 0);
+        const file = try std.Io.Dir.openFileAbsolute(io, "/dev/tty", .{ .mode = .read_write });
 
         // Set the termios of the tty
-        const termios = try makeRaw(fd);
+        const termios = try makeRaw(file.handle);
 
+        handler_mutex_io = io; // HÄCK
         var act = posix.Sigaction{
             .handler = .{ .handler = PosixTty.handleWinch },
             .mask = switch (builtin.os.tag) {
@@ -69,12 +71,10 @@ pub const PosixTty = struct {
         posix.sigaction(posix.SIG.WINCH, &act, null);
         handler_installed = true;
 
-        const file = std.fs.File{ .handle = fd };
-
         const self: PosixTty = .{
-            .fd = fd,
+            .fd = file.handle,
             .termios = termios,
-            .tty_writer = .initStreaming(file, buffer),
+            .tty_writer = .initStreaming(file, io, buffer),
         };
 
         global_tty = self;
@@ -83,12 +83,12 @@ pub const PosixTty = struct {
     }
 
     /// release resources associated with the Tty return it to its original state
-    pub fn deinit(self: PosixTty) void {
+    pub fn deinit(self: PosixTty, io: std.Io) void {
         posix.tcsetattr(self.fd, .FLUSH, self.termios) catch |err| {
             std.log.err("couldn't restore terminal: {}", .{err});
         };
         if (builtin.os.tag != .macos) // closing /dev/tty may block indefinitely on macos
-            posix.close(self.fd);
+            std.Io.File.close(.{ .handle = self.fd, .flags = .{ .nonblocking = false } }, io);
     }
 
     /// Resets the signal handler to it's default
@@ -117,16 +117,16 @@ pub const PosixTty = struct {
     /// Install a signal handler for winsize. A maximum of 8 handlers may be
     /// installed
     pub fn notifyWinsize(handler: SignalHandler) !void {
-        handler_mutex.lock();
-        defer handler_mutex.unlock();
+        try handler_mutex.lock(handler_mutex_io);
+        defer handler_mutex.unlock(handler_mutex_io);
         if (handler_idx == handlers.len) return error.OutOfMemory;
         handlers[handler_idx] = handler;
         handler_idx += 1;
     }
 
-    fn handleWinch(_: c_int) callconv(.c) void {
-        handler_mutex.lock();
-        defer handler_mutex.unlock();
+    fn handleWinch(_: posix.SIG) callconv(.c) void {
+        handler_mutex.lock(handler_mutex_io) catch @panic("kcAjaj");
+        defer handler_mutex.unlock(handler_mutex_io);
         var i: usize = 0;
         while (i < handler_idx) : (i += 1) {
             const handler = handlers[i];
